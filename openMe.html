@@ -54,20 +54,120 @@ function ready(error, paragraphs) {
   if (error) throw error;
 
 
-  rj_paragraphs = paragraphs.filter(row => row.WorkID === "romeojuliet");
-  console.table(rj_paragraphs)
-  svg.append("g")
-//       .attr("class", "counties")
-//     .selectAll("path")
-//       .data(topojson.feature(us, us.objects.counties).features)
-//     .enter().append("path")
-//       .attr("class", function(d) { return quantize(rateById.get(String(d.id))); })
-//       .attr("d", path);
+  const rj_paragraphs = paragraphs.filter(row => row.WorkID === "romeojuliet");
 
-//   svg.append("path")
-//       .datum(topojson.mesh(us, us.objects.states, function(a, b) { return a !== b; }))
-//       .attr("class", "states")
-//       .attr("d", path);
+const width = 900;
+const height = 80;
+var margin = { top: 10, right: 20, bottom: 25, left: 20 };
+const innerWidth = width - margin.left - margin.right;
+var innerHeight = height - margin.top - margin.bottom;
+
+// Assign the padded <g> group to a new variable
+const chartGroup = svg.append("svg")
+  .attr("width", width)
+  .attr("height", height)
+  .append("g")
+  .attr("transform", `translate(${margin.left},${margin.top})`);
+
+const rj_colors = new Map([
+  ["ROMEO", "#2b8cbe"],
+  ["JULIET", "#f768a1"]
+]);
+
+function getSpeakerColor(speaker, color_map) {
+  if (!speaker) return "#cccccc";
+  const cleanName = speaker.trim().toUpperCase();
+  return color_map.get(cleanName) ?? "#cccccc";
+}
+
+// Increase bottom margin to fit both Scene and Act labels
+ margin = { top: 10, right: 20, bottom: 35, left: 20 };
+ innerHeight = height - margin.top - margin.bottom;
+
+function colorAct(paragraph_data, act_num, x_offset, container, color_map) {
+  const act_width = innerWidth / 5;
+  const act_paragraph_data = paragraph_data.filter(row => +row.Section === act_num);
+
+  const xScale = d3.scaleLinear()
+    .domain([0, act_paragraph_data.length])
+    .range([0, act_width]);
+
+  const blockWidth = act_width / act_paragraph_data.length;
+
+  const actGroup = container.append("g")
+    .attr("class", `act-${act_num}`)
+    .attr("transform", `translate(${x_offset}, 0)`);
+
+  // 1. Draw the timeline blocks
+  actGroup.selectAll("rect")
+    .data(act_paragraph_data)
+    .enter()
+    .append("rect")
+    .attr("x", (d, i) => xScale(i))
+    .attr("y", 0)
+    .attr("width", Math.max(1, blockWidth))
+    .attr("height", innerHeight)
+    .attr("fill", d => getSpeakerColor(d.CharID, color_map))
+    .append("title")
+    .text((d, i) => `Act ${d.Section}, Scene ${d.Chapter} (${d.CharID}): ${d.PlainText}`);
+
+  // 2. Find the starting index of every Scene (Chapter) in this Act
+  const sceneStarts = [];
+  let currentChapter = null;
+
+  act_paragraph_data.forEach((row, i) => {
+    const chapterNum = +row.Chapter;
+    if (chapterNum !== currentChapter) {
+      sceneStarts.push({
+        act: act_num,
+        scene: chapterNum,
+        xPos: xScale(i)
+      });
+      currentChapter = chapterNum;
+    }
+  });
+
+  // 3. Draw a small tick mark at the start of each Scene
+  actGroup.selectAll(".scene-tick")
+    .data(sceneStarts)
+    .enter()
+    .append("line")
+    .attr("class", "scene-tick")
+    .attr("x1", d => d.xPos)
+    .attr("x2", d => d.xPos)
+    .attr("y1", innerHeight)
+    .attr("y2", innerHeight + 5)
+    .attr("stroke", "#333");
+
+  // 4. Add "Act.Scene" labels (e.g., "1.1", "1.2") at each Scene start
+  actGroup.selectAll(".scene-label")
+    .data(sceneStarts)
+    .enter()
+    .append("text")
+    .attr("class", "scene-label")
+    .attr("x", d => d.xPos + 2)
+    .attr("y", innerHeight + 15)
+    .style("font-size", "10px")
+    .style("fill", "#444")
+    .text(d => `${d.act}.${d.scene}`);
+
+  // 5. Add a centered "Act X" label underneath the Act segment
+  actGroup.append("text")
+    .attr("class", "act-label")
+    .attr("x", act_width / 2)
+    .attr("y", innerHeight + 30)
+    .attr("text-anchor", "middle")
+    .style("font-size", "12px")
+    .style("font-weight", "bold")
+    .text(`Act ${act_num}`);
+}
+
+
+    // Loop through all 5 acts cleanly
+    const act_width = innerWidth / 5;
+    [1, 2, 3, 4, 5].forEach((actNum, index) => {
+      colorAct(rj_paragraphs, actNum, index * act_width, chartGroup, rj_colors);
+    });
 }
 
 </script>
