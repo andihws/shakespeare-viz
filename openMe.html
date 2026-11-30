@@ -3,171 +3,265 @@
 <meta charset="utf-8">
 <style>
 
+body {
+  font-family: sans-serif;
+}
+
 h1 {
   padding-left: 40px;
   margin-bottom: -10px;
 }
 
+svg text {
+  user-select: none;
+}
+
+.layout {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  margin-top: 24px;
+}
+
+#play-select {
+  margin-left: 20px;
+  margin-bottom: 8px;
+  font-size: 14px;
+  padding: 2px 4px;
+}
+
+.character-panel {
+  width: 220px;
+  flex: none;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.character-panel-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 8px;
+  border-bottom: 1px solid #eee;
+}
+
+.character-panel-title {
+  font-weight: bold;
+}
+
+.character-panel-list {
+  max-height: 420px;
+  overflow-y: auto;
+  padding: 4px 0;
+}
+
+.character-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.character-row:hover {
+  background: #f4f4f4;
+}
+
+.character-row input[type=color] {
+  width: 22px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+.character-name {
+  flex: 1;
+}
+
+.character-count {
+  color: #999;
+}
+
+.timeline-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 20px;
+  margin-bottom: 8px;
+}
+
+#play-select {
+  margin: 0;
+}
+
+#add-timeline {
+  font-size: 13px;
+}
+
+#timeline {
+  overflow-x: auto;
+  max-width: 940px;
+}
 
 </style>
-<h1></h1></br>
-<svg width="960" height="600"></svg>
+<h1></h1>
+<div class="layout">
+  <div id="character-panel"></div>
+  <div>
+    <div class="timeline-controls">
+      <select id="play-select" aria-label="Play in the active timeline"></select>
+      <button id="add-timeline" type="button">+ Add timeline</button>
+    </div>
+    <div id="timeline"></div>
+  </div>
+</div>
 <script src="js/d3.v7.min.js"></script>
+<script src="js/tooltip.js"></script>
+<script src="js/timeline.js"></script>
+<script src="js/characterPanel.js"></script>
 <!-- <script src="js/topojson.v1.min.js"></script> -->
 <script>
 
 var title = d3.select("h1")
     .text("Shake spear");
 
-var svg = d3.select("svg"),
-    width = +svg.attr("width"),
-    height = +svg.attr("height");
+const DEFAULT_PLAY = "romeojuliet";
+const STAGE_DIRECTION_ID = "xxx";
+const UNHIGHLIGHTED_COLOR = "#cccccc";
+
+// Starting colors for plays that have hand-picked ones; other plays start
+// with their two biggest speakers highlighted.
+const PRESET_COLORS = {
+  romeojuliet: [["romeo", "#2b8cbe"], ["juliet", "#f768a1"]]
+};
 
 
-
-
+// The tables quote fields with "~" instead of '"'. Escape real quotes, then
+// turn the tildes into standard CSV quotes.
+function loadTildeText(path) {
+  return d3.text(path).then(rawText => rawText
+    .replace(/"/g, '""')
+    .replace(/~/g, '"'));
+}
 
 Promise.all([
-    d3.text("filtered_tables/paragraphs").then(rawText => {
- 
-  const normalizedCsv = rawText
-    .replace(/"/g, '""')
-    .replace(/~/g, '"');
-
-  // Parse the normalized string into D3's standard array of objects
-  return d3.csvParse(normalizedCsv, d3.autoType); // omit d3.autoType if you want raw strings
-  
-})
-]).then(function(results) {
-    var paragraphs = results[0];
-    
-    // console.table(paragraphs)
-
-    ready(null, paragraphs);
+  loadTildeText("filtered_tables/paragraphs").then(text => d3.csvParse(text, d3.autoType)),
+  loadTildeText("filtered_tables/characters").then(text => d3.csvParse(text)),
+  // The chapters header row is malformed ("~Section~~~"), so read columns by position.
+  loadTildeText("filtered_tables/chapters").then(text => d3.csvParseRows(text)
+    .slice(1)
+    .map(r => ({ WorkID: r[1], Section: r[3], Chapter: r[4], Description: r[5] }))),
+  loadTildeText("filtered_tables/works").then(text => d3.csvParse(text))
+]).then(function([paragraphs, characters, chapters, works]) {
+    ready(null, paragraphs, characters, chapters, works);
 }).catch(function(error) {
     ready(error);
 });
 
 
 
-function ready(error, paragraphs) {
+function ready(error, paragraphs, characters, chapters, works) {
   if (error) throw error;
 
+  const normId = id => String(id ?? "").trim().toLowerCase();
 
-  const rj_paragraphs = paragraphs.filter(row => row.WorkID === "romeojuliet");
+  const paragraphsByPlay = d3.group(paragraphs, d => d.WorkID);
+  const nameById = new Map(characters.map(c => [normId(c.CharID), c.CharName]));
 
-const width = 900;
-const height = 80;
-var margin = { top: 10, right: 20, bottom: 25, left: 20 };
-const innerWidth = width - margin.left - margin.right;
-var innerHeight = height - margin.top - margin.bottom;
+  // Per-play highlighted characters: Map<workId, Map<charId, color>>.
+  const colorsByPlay = new Map();
 
-// Assign the padded <g> group to a new variable
-const chartGroup = svg.append("svg")
-  .attr("width", width)
-  .attr("height", height)
-  .append("g")
-  .attr("transform", `translate(${margin.left},${margin.top})`);
+  function colorFor(charId, workId) {
+    return colorsByPlay.get(workId)?.get(normId(charId)) ?? UNHIGHLIGHTED_COLOR;
+  }
 
-const rj_colors = new Map([
-  ["ROMEO", "#2b8cbe"],
-  ["JULIET", "#f768a1"]
-]);
+  // Characters with at least one speech in the play, most bars first.
+  function castFor(workId) {
+    const rows = paragraphsByPlay.get(workId) ?? [];
+    return d3.rollups(rows.filter(r => normId(r.CharID) !== STAGE_DIRECTION_ID),
+                      v => v.length, r => normId(r.CharID))
+      .map(([id, count]) => ({ id, name: nameById.get(id) ?? id, count }))
+      .sort((a, b) => b.count - a.count);
+  }
 
-function getSpeakerColor(speaker, color_map) {
-  if (!speaker) return "#cccccc";
-  const cleanName = speaker.trim().toUpperCase();
-  return color_map.get(cleanName) ?? "#cccccc";
-}
+  function defaultColors(workId) {
+    const preset = PRESET_COLORS[workId];
+    if (preset) return new Map(preset);
+    return new Map(castFor(workId).slice(0, 2).map((c, i) => [c.id, d3.schemeTableau10[i]]));
+  }
 
-// Increase bottom margin to fit both Scene and Act labels
- margin = { top: 10, right: 20, bottom: 35, left: 20 };
- innerHeight = height - margin.top - margin.bottom;
+  // Plays that have paragraphs, sorted by title.
+  const plays = works
+    .filter(w => paragraphsByPlay.has(w.WorkID))
+    .sort((a, b) => d3.ascending(a.Title, b.Title));
+  const titleById = new Map(plays.map(w => [w.WorkID, w.Title]));
 
-function colorAct(paragraph_data, act_num, x_offset, container, color_map) {
-  const act_width = innerWidth / 5;
-  const act_paragraph_data = paragraph_data.filter(row => +row.Section === act_num);
+  // The stacked timelines, top to bottom; the active one drives the dropdown
+  // and the character menu.
+  let stack = [DEFAULT_PLAY];
+  let activeIndex = 0;
 
-  const xScale = d3.scaleLinear()
-    .domain([0, act_paragraph_data.length])
-    .range([0, act_width]);
-
-  const blockWidth = act_width / act_paragraph_data.length;
-
-  const actGroup = container.append("g")
-    .attr("class", `act-${act_num}`)
-    .attr("transform", `translate(${x_offset}, 0)`);
-
-  // 1. Draw the timeline blocks
-  actGroup.selectAll("rect")
-    .data(act_paragraph_data)
-    .enter()
-    .append("rect")
-    .attr("x", (d, i) => xScale(i))
-    .attr("y", 0)
-    .attr("width", Math.max(1, blockWidth))
-    .attr("height", innerHeight)
-    .attr("fill", d => getSpeakerColor(d.CharID, color_map))
-    .append("title")
-    .text((d, i) => `Act ${d.Section}, Scene ${d.Chapter} (${d.CharID}): ${d.PlainText}`);
-
-  // 2. Find the starting index of every Scene (Chapter) in this Act
-  const sceneStarts = [];
-  let currentChapter = null;
-
-  act_paragraph_data.forEach((row, i) => {
-    const chapterNum = +row.Chapter;
-    if (chapterNum !== currentChapter) {
-      sceneStarts.push({
-        act: act_num,
-        scene: chapterNum,
-        xPos: xScale(i)
-      });
-      currentChapter = chapterNum;
+  const tooltip = createTimelineTooltip({ characters, chapters, colorFor });
+  const timeline = createTimeline({
+    container: "#timeline",
+    tooltip,
+    colorFor,
+    onSelect: i => { activeIndex = i; render(); },
+    onRemove: i => {
+      if (stack.length <= 1) return;
+      stack.splice(i, 1);
+      if (activeIndex > i || activeIndex >= stack.length) activeIndex = Math.max(0, activeIndex - 1);
+      render();
     }
   });
+  const panel = createCharacterPanel({
+    container: "#character-panel",
+    onChange: () => timeline.recolor()
+  });
 
-  // 3. Draw a small tick mark at the start of each Scene
-  actGroup.selectAll(".scene-tick")
-    .data(sceneStarts)
-    .enter()
-    .append("line")
-    .attr("class", "scene-tick")
-    .attr("x1", d => d.xPos)
-    .attr("x2", d => d.xPos)
-    .attr("y1", innerHeight)
-    .attr("y2", innerHeight + 5)
-    .attr("stroke", "#333");
+  const playSelect = d3.select("#play-select");
 
-  // 4. Add "Act.Scene" labels (e.g., "1.1", "1.2") at each Scene start
-  actGroup.selectAll(".scene-label")
-    .data(sceneStarts)
-    .enter()
-    .append("text")
-    .attr("class", "scene-label")
-    .attr("x", d => d.xPos + 2)
-    .attr("y", innerHeight + 15)
-    .style("font-size", "10px")
-    .style("fill", "#444")
-    .text(d => `${d.act}.${d.scene}`);
-
-  // 5. Add a centered "Act X" label underneath the Act segment
-  actGroup.append("text")
-    .attr("class", "act-label")
-    .attr("x", act_width / 2)
-    .attr("y", innerHeight + 30)
-    .attr("text-anchor", "middle")
-    .style("font-size", "12px")
-    .style("font-weight", "bold")
-    .text(`Act ${act_num}`);
-}
-
-
-    // Loop through all 5 acts cleanly
-    const act_width = innerWidth / 5;
-    [1, 2, 3, 4, 5].forEach((actNum, index) => {
-      colorAct(rj_paragraphs, actNum, index * act_width, chartGroup, rj_colors);
+  function render() {
+    stack.forEach(workId => {
+      if (!colorsByPlay.has(workId)) colorsByPlay.set(workId, defaultColors(workId));
     });
+
+    timeline.draw(stack.map(workId => ({
+      workId,
+      title: titleById.get(workId) ?? workId,
+      rows: paragraphsByPlay.get(workId) ?? []
+    })), activeIndex);
+
+    const active = stack[activeIndex];
+    playSelect.property("value", active);
+    panel.setPlay(castFor(active), colorsByPlay.get(active));
+  }
+
+  // Dropdown: change the play shown in the active timeline.
+  playSelect
+    .on("change", function () {
+      stack[activeIndex] = this.value;
+      render();
+    })
+    .selectAll("option")
+    .data(plays)
+    .join("option")
+    .attr("value", d => d.WorkID)
+    .text(d => d.Title);
+
+  // Add a timeline below the others with the first play not already stacked.
+  d3.select("#add-timeline").on("click", () => {
+    const next = plays.find(w => !stack.includes(w.WorkID)) ?? plays[0];
+    stack.push(next.WorkID);
+    activeIndex = stack.length - 1;
+    render();
+  });
+
+  render();
 }
 
 </script>
+
