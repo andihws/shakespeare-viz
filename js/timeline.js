@@ -8,20 +8,28 @@
 //
 // Usage:
 //   const timeline = createTimeline({ container: "#timeline", tooltip, colorFor, onSelect, onRemove, detail });
-//   timeline.draw([{ workId, title, rows }, ...], activeIndex);
+//   timeline.draw([{ workId, title, rows }, ...], activeIndex);   // activeIndex -1: none selected
 //   timeline.recolor();              // re-apply colorFor without redrawing
+//   timeline.setMode("parchment");   // "magnify" (fisheye) or "parchment" (section highlight)
+//   timeline.clearRange();           // remove the parchment highlight
 //
 // `tooltip`  - object with show(event, row) / move(event) / hide() (see tooltip.js)
 // `colorFor` - function(CharID, WorkID, row) -> fill color for that speech's bar
 // `onSelect` - function(index), called when a row's title is clicked
 // `onRemove` - function(index), called when a row's "×" is clicked
+// `onRangeChange` - function({ workId, trackIndex, rows } | null), called in
+//              parchment view when the highlighted section changes or is cleared
 // `detail`   - optional element (or selector) shown directly under the active
 //              row, e.g. the character menu. The rows below it move down to
 //              make room; when the last row is active it sits under the act labels.
 //
 // The module knows nothing about plays or characters beyond the rows it is given.
 
-function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onRemove = () => {}, detail = null }) {
+function createTimeline({
+  container, tooltip, colorFor,
+  onSelect = () => {}, onRemove = () => {}, onRangeChange = () => {},
+  detail = null
+}) {
   // The timeline fills its container's width and redraws when the window resizes.
   const margin = { top: 16, right: 16, bottom: 8, left: 16 };
   const MIN_INNER_WIDTH = 400;
@@ -283,9 +291,11 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
     lockMarker
       .style("display", fisheyeLocked ? null : "none")
       .attr("transform", `translate(${fisheyeFocus ?? 0},${TITLE_HEIGHT})`);
-    hint.text(fisheyeLocked
-      ? "Fisheye locked — shift-click to unlock"
-      : "Hover to magnify — shift-click to lock the fisheye on a section");
+    hint.text(mode === "parchment"
+      ? "Click a bar to read the script there — drag the highlight's edges to show more"
+      : fisheyeLocked
+        ? "Magnifier locked — shift-click to unlock"
+        : "Hover to magnify — shift-click to lock the magnifier on a section");
   }
 
   // Act labels sit just right of their act's separator line. When the fisheye
@@ -319,7 +329,7 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
 
   chartGroup
     .on("mousemove", event => {
-      if (fisheyeLocked) return;
+      if (mode !== "magnify" || fisheyeLocked) return;
       fisheyeFocus = clampX(d3.pointer(event, chartGroup.node())[0]);
       // Many stacked rows means many bars: redraw at most once per frame.
       if (!frameRequested) {
@@ -331,18 +341,159 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
       }
     })
     .on("mouseleave", () => {
-      if (fisheyeLocked) return;
+      if (mode !== "magnify" || fisheyeLocked) return;
       fisheyeFocus = null;
       updateFisheye(true);
     })
     .on("click", event => {
-      if (!event.shiftKey) return;
+      if (mode !== "magnify" || !event.shiftKey) return;
       const x = clampX(d3.pointer(event, chartGroup.node())[0]);
       // Shift-click toggles: lock on this section, or unlock and follow the mouse.
       fisheyeLocked = !fisheyeLocked;
       fisheyeFocus = x;
       updateFisheye(true);
     });
+
+  // ---- Parchment view: highlight a section of one row ----------------------
+  //
+  // Each row gets a horizontal brush over its bars. A plain click highlights
+  // the clicked speech and one on each side; dragging draws or resizes the
+  // highlight, which snaps to bar edges when released. Only one row has a
+  // highlight at a time. The highlight is remembered by play and paragraph
+  // numbers, so it survives redraws.
+
+  const PRESET_SPREAD = 1;       // speeches on each side of a clicked one
+  let mode = "magnify";
+  let range = null;              // { workId, trackIndex, firstNum, lastNum }
+  let brushes = [];              // per row: { brush, group, bars, workId }
+  let brushFrame = null;
+
+  // Speeches whose bars overlap [x0, x1].
+  const barsIn = (bars, [x0, x1]) => bars.filter(b => b.x1 > x0 + 0.5 && b.x0 < x1 - 0.5);
+
+  function nearestBar(bars, x) {
+    return bars.find(b => x >= b.x0 && x < b.x1) ??
+      d3.least(bars, b => Math.min(Math.abs(b.x0 - x), Math.abs(b.x1 - x)));
+  }
+
+  function emitRange(i, covered) {
+    if (!covered.length) {
+      range = null;
+      onRangeChange(null);
+      return;
+    }
+    const workId = brushes[i].workId;
+    range = { workId, trackIndex: i, firstNum: +covered[0].ParagraphNum, lastNum: +covered[covered.length - 1].ParagraphNum };
+    onRangeChange({ workId, trackIndex: i, rows: covered });
+  }
+
+  // Move a brush without reporting it (programmatic moves have no sourceEvent).
+  const moveSilently = (b, sel) => b.group.call(b.brush.move, sel);
+
+  function setupBrushes(tracks) {
+    brushes = [];
+    if (mode !== "parchment") return;
+
+    layer.selectAll("g.track").each(function (d) {
+      const i = d.index;
+      const g = d3.select(this);
+      const bars = g.selectAll("rect.block").data().sort((a, b) => a.x0 - b.x0);
+      const brush = d3.brushX()
+        .extent([[0, TITLE_HEIGHT], [totalWidth, TITLE_HEIGHT + BAR_HEIGHT]])
+        .handleSize(8);
+      const group = g.append("g").attr("class", "range-brush");
+      const b = { brush, group, bars, workId: tracks[i].workId };
+      brushes[i] = b;
+
+      brush
+        .on("start", event => {
+          if (!event.sourceEvent) return;
+          // Starting a highlight on this row clears the others.
+          brushes.forEach((other, j) => {
+            if (j !== i && other && d3.brushSelection(other.group.node())) moveSilently(other, null);
+          });
+        })
+        .on("brush", event => {
+          if (!event.sourceEvent || !event.selection) return;
+          // Report while dragging, at most once per frame.
+          const sel = event.selection;
+          if (brushFrame) cancelAnimationFrame(brushFrame);
+          brushFrame = requestAnimationFrame(() => {
+            brushFrame = null;
+            emitRange(i, barsIn(bars, sel));
+          });
+        })
+        .on("end", event => {
+          if (!event.sourceEvent) return;
+          if (brushFrame) { cancelAnimationFrame(brushFrame); brushFrame = null; }
+          if (!bars.length) return emitRange(i, []);
+
+          let covered;
+          if (!event.selection) {
+            // Plain click: preset to the clicked speech and its neighbours.
+            const x = d3.pointer(event.sourceEvent, group.node())[0];
+            const k = bars.indexOf(nearestBar(bars, x));
+            covered = bars.slice(Math.max(0, k - PRESET_SPREAD), k + PRESET_SPREAD + 1);
+          } else {
+            covered = barsIn(bars, event.selection);
+            if (!covered.length) covered = [nearestBar(bars, d3.mean(event.selection))];
+          }
+          // Snap to the edges of the covered bars.
+          moveSilently(b, [covered[0].x0, covered[covered.length - 1].x1]);
+          emitRange(i, covered);
+        });
+
+      // selectAll, not select: select() would copy the row's datum onto the
+      // brush's parts and break d3.brush, which keeps its own data on them.
+      group.call(brush);
+      group.selectAll(".overlay").style("cursor", "pointer");
+      group.selectAll(".selection")
+        .attr("fill", "#e8d5a8")
+        .attr("fill-opacity", 0.45)
+        .attr("stroke", "#7a5a2b")
+        .attr("stroke-width", 1.5);
+      group.selectAll(".handle")
+        .attr("fill", "#7a5a2b")
+        .attr("fill-opacity", 0.55);
+    });
+
+    restoreRange();
+  }
+
+  // Put the remembered highlight back after a redraw, on the same play.
+  function restoreRange() {
+    if (!range) return;
+    let i = brushes[range.trackIndex]?.workId === range.workId
+      ? range.trackIndex
+      : brushes.findIndex(b => b && b.workId === range.workId);
+    if (i < 0) {
+      // That play is no longer stacked.
+      range = null;
+      onRangeChange(null);
+      return;
+    }
+    const b = brushes[i];
+    const covered = b.bars.filter(r => +r.ParagraphNum >= range.firstNum && +r.ParagraphNum <= range.lastNum);
+    if (!covered.length) return;
+    range.trackIndex = i;
+    moveSilently(b, [covered[0].x0, covered[covered.length - 1].x1]);
+  }
+
+  function setMode(next) {
+    if (next === mode) return;
+    mode = next;
+    fisheyeFocus = null;
+    fisheyeLocked = false;
+    layer.selectAll(".range-brush").remove();
+    brushes = [];
+    if (mode === "parchment") {
+      if (lastTracks) setupBrushes(lastTracks);
+    } else if (range) {
+      range = null;
+      onRangeChange(null);
+    }
+    updateFisheye(false);
+  }
 
   // ---- Resize --------------------------------------------------------------
 
@@ -382,6 +533,21 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
   // Every y position that depends on which row is active, as plain numbers so
   // two layouts can be blended.
   function computeLayout(n, activeIndex, gap) {
+    const hasActive = activeIndex >= 0 && activeIndex < n;
+    if (!hasActive) {
+      // Nothing selected: rows sit evenly, and the card fades out where it was.
+      const pitch = ROW_HEIGHT + ROW_SPACING;
+      const stackHeight = n * ROW_HEIGHT + Math.max(0, n - 1) * ROW_SPACING;
+      return {
+        rowY: d3.range(n).map(i => i * pitch),
+        stackHeight,
+        svgHeight: margin.top + stackHeight + FOOTER_HEIGHT + margin.bottom,
+        detailTop: currentLayout?.detailTop ?? 0,
+        cardY: currentLayout?.cardY ?? 0,
+        cardHeight: currentLayout?.cardHeight ?? 0,
+        cardOpacity: 0
+      };
+    }
     const activeIsLast = activeIndex >= n - 1;
     const gapInStack = activeIsLast ? 0 : gap;
     const pitch = ROW_HEIGHT + ROW_SPACING;
@@ -400,7 +566,9 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
       cardY: rowY[activeIndex] - CARD_PAD,
       cardHeight: activeIsLast
         ? (footerBottom + margin.bottom - margin.top) + gap - DETAIL_SPACING + CARD_PAD - (rowY[activeIndex] - CARD_PAD)
-        : CARD_PAD + ROW_HEIGHT + gapInStack - DETAIL_SPACING + CARD_PAD
+        : CARD_PAD + ROW_HEIGHT + gapInStack - DETAIL_SPACING + CARD_PAD,
+      // A single timeline needs no card: there is nothing to tell it apart from.
+      cardOpacity: n > 1 ? 1 : 0
     };
   }
 
@@ -414,21 +582,25 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
       svgHeight: t < 1 ? Math.max(a.svgHeight, b.svgHeight) : b.svgHeight,
       detailTop: mix(a.detailTop, b.detailTop)(t),
       cardY: mix(a.cardY, b.cardY)(t),
-      cardHeight: mix(a.cardHeight, b.cardHeight)(t)
+      cardHeight: mix(a.cardHeight, b.cardHeight)(t),
+      cardOpacity: mix(a.cardOpacity, b.cardOpacity)(t)
     };
   }
 
   function layoutsEqual(a, b) {
     return a.rowY.length === b.rowY.length &&
       a.rowY.every((y, i) => y === b.rowY[i]) &&
-      a.svgHeight === b.svgHeight && a.detailTop === b.detailTop;
+      a.svgHeight === b.svgHeight && a.detailTop === b.detailTop &&
+      a.cardY === b.cardY && a.cardOpacity === b.cardOpacity;
   }
 
   function applyLayout(L) {
     svg.attr("height", L.svgHeight);
     capture.attr("height", L.stackHeight + 20);
     hint.attr("y", margin.top + L.stackHeight + 32);
-    highlight.attr("y", L.cardY).attr("height", Math.max(0, L.cardHeight));
+    highlight.attr("y", L.cardY)
+      .attr("height", Math.max(0, L.cardHeight))
+      .attr("opacity", L.cardOpacity);
     layer.selectAll("g.track").attr("transform", d => `translate(0,${L.rowY[d.index]})`);
     layer.selectAll(".act-line")
       .attr("y1", d => L.rowY[d.index] + TITLE_HEIGHT)
@@ -442,7 +614,7 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
 
   const api = {
     // Redraw the whole stack. `tracks` = [{ workId, title, rows }].
-    draw(tracks, activeIndex = 0) {
+    draw(tracks, activeIndex = -1) {
       lastTracks = tracks;
       lastActiveIndex = activeIndex;
       layer.selectAll("*").interrupt().remove();
@@ -457,8 +629,11 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
       // Vertical layout. The detail element opens under the active row and
       // the rows below it move down by its height; under the last row it goes
       // below the act labels instead.
-      const gap = detailHeight();
-      lastDetailHeight = gap;
+      // With no row selected the detail element is hidden and takes no room.
+      const hasActive = activeIndex >= 0 && activeIndex < tracks.length;
+      if (detailNode) d3.select(detailNode).style("display", hasActive ? null : "none");
+      lastDetailHeight = detailHeight();
+      const gap = hasActive ? lastDetailHeight : 0;
       const target = computeLayout(tracks.length, activeIndex, gap);
 
       svg.attr("width", totalWidth + margin.left + margin.right);
@@ -466,7 +641,7 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
       highlight
         .attr("x", -HIGHLIGHT_PAD - 2)
         .attr("width", totalWidth + 2 * HIGHLIGHT_PAD + 4)
-        .style("display", tracks.length > 1 ? null : "none");
+        .style("display", null);
 
       tracks.forEach((track, i) => {
         const trackGroup = layer.append("g")
@@ -544,6 +719,14 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
       fisheyeFocus = null;
       fisheyeLocked = false;
       updateFisheye(false);
+      setupBrushes(tracks);
+    },
+
+    setMode,
+
+    clearRange() {
+      range = null;
+      brushes.forEach(b => b && d3.brushSelection(b.group.node()) && moveSilently(b, null));
     },
 
     // Re-apply colorFor to every bar, e.g. after the color menu changes.

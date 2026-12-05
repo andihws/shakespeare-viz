@@ -1,99 +1,22 @@
 // Tooltip for examining bars in the play timeline.
 //
 // Usage:
-//   const tooltip = createTimelineTooltip({ characters, chapters, colorFor });
+//   const tooltip = createTimelineTooltip({ playText, colorFor });
 //   selection.on("mouseenter", (event, d) => tooltip.show(event, d))
 //            .on("mousemove",  event => tooltip.move(event))
 //            .on("mouseleave", () => tooltip.hide());
 //
-// `characters` - rows from filtered_tables/characters ({ CharID, CharName, Description })
-// `chapters`   - rows of { WorkID, Section, Chapter, Description } from filtered_tables/chapters
-// `colorFor`   - function(CharID, WorkID, row) -> color for the speaker name
+// `playText` - text cleaning helpers from createPlayText (js/playText.js)
+// `colorFor` - function(CharID, WorkID, row) -> color for the speaker name
 //
-// All cleaning of speaker IDs, speech text and scene locations happens here,
-// so callers only pass the raw paragraph row. Works for any play: CharIDs are
-// unique across plays, and scenes are looked up by the row's WorkID.
+// Callers only pass the raw paragraph row; speaker IDs, speech text and scene
+// locations are cleaned by playText. Works for any play: CharIDs are unique
+// across plays, and scenes are looked up by the row's WorkID.
 
-function createTimelineTooltip({ characters, chapters, colorFor = () => "#333" }) {
+function createTimelineTooltip({ playText, colorFor = () => "#333" }) {
   const MAX_LINES = 8;
   const OFFSET = 12;
-  const STAGE_DIRECTION_ID = "xxx";
-
-  // ---- Lookup tables -------------------------------------------------------
-
-  const charById = new Map(
-    characters.map(c => [String(c.CharID).trim().toLowerCase(), c])
-  );
-
-  const sceneByKey = new Map(
-    chapters.map(c => [`${c.WorkID}.${+c.Section}.${+c.Chapter}`, decodeEntities(c.Description || "")])
-  );
-
-  // ---- Cleaning helpers ----------------------------------------------------
-
-  // Decode HTML entities such as "&#8217;" without parsing the string as HTML.
-  function decodeEntities(s) {
-    const textarea = document.createElement("textarea");
-    textarea.innerHTML = s;
-    return textarea.value.trim();
-  }
-
-  function titleCase(s) {
-    return s.replace(/\b\w/g, ch => ch.toUpperCase());
-  }
-
-  function cleanSpeaker(charId) {
-    const id = String(charId ?? "").trim().toLowerCase();
-    if (!id || id === STAGE_DIRECTION_ID) return { name: "Stage direction", role: "" };
-
-    const c = charById.get(id);
-    // Some names are missing ("?") in the data; fall back to the ID.
-    const name = c && c.CharName && c.CharName !== "?" ? c.CharName : null;
-    if (c) return { name: name || titleCase(id.replace(/-[a-z0-9]+$/, "")), role: (c.Description || "").trim() };
-
-    // Unknown ID: drop the play suffix ("-rj") and make it readable.
-    return { name: titleCase(id.replace(/-[a-z0-9]+$/, "")), role: "" };
-  }
-
-  // Turn raw PlainText into lines of segments: [{ text, direction }].
-  // "[p]" separates lines; "[...]" marks stage directions, which may span lines.
-  function cleanLines(text) {
-    const rawLines = String(text ?? "").trim().split("[p]");
-    const lines = [];
-    let inDirection = false;
-
-    rawLines.forEach(raw => {
-      const segments = [];
-      let buffer = "";
-      const flush = () => {
-        const t = buffer.replace(/\s+/g, " ").trim();
-        if (t) segments.push({ text: t, direction: inDirection });
-        buffer = "";
-      };
-
-      for (const ch of raw) {
-        if (ch === "[") { flush(); inDirection = true; }
-        else if (ch === "]") { flush(); inDirection = false; }
-        else buffer += ch;
-      }
-      flush();
-
-      if (segments.length) lines.push(segments);
-    });
-
-    return lines;
-  }
-
-  function formatLocation(workId, act, scene) {
-    const a = +act, s = +scene;
-    let label;
-    if (a === 0) label = "Prologue";
-    else if (s === 0) label = `Act ${a}, Prologue`;
-    else label = `Act ${a}, Scene ${s}`;
-
-    const place = sceneByKey.get(`${workId}.${a}.${s}`);
-    return place ? `${label} · ${place}` : label;
-  }
+  const { cleanSpeaker, cleanLines, formatLocation, isStageDirection } = playText;
 
   // ---- DOM -----------------------------------------------------------------
 
@@ -117,7 +40,7 @@ function createTimelineTooltip({ characters, chapters, colorFor = () => "#333" }
     tip.selectAll("*").remove();
 
     const speaker = cleanSpeaker(row.CharID);
-    const isDirection = String(row.CharID).trim().toLowerCase() === STAGE_DIRECTION_ID;
+    const isDirection = isStageDirection(row.CharID);
 
     tip.append("div")
       .style("font-weight", "bold")
