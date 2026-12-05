@@ -2,32 +2,41 @@
 // Rows are aligned by act: every act gets one shared column, as wide as the
 // longest version of that act among the stacked plays, and each play stretches
 // its bars to fill the column. Acts only some plays have still get a column
-// (empty in the other rows), which can make the timeline wider than its base
-// width. A fisheye follows the mouse across all rows (shift-click to lock).
+// (empty in the other rows). All columns together fit the container's width,
+// so the timeline never scrolls sideways. A fisheye follows the mouse across
+// all rows (shift-click to lock).
 //
 // Usage:
-//   const timeline = createTimeline({ container: "#timeline", tooltip, colorFor, onSelect, onRemove });
+//   const timeline = createTimeline({ container: "#timeline", tooltip, colorFor, onSelect, onRemove, detail });
 //   timeline.draw([{ workId, title, rows }, ...], activeIndex);
 //   timeline.recolor();              // re-apply colorFor without redrawing
 //
 // `tooltip`  - object with show(event, row) / move(event) / hide() (see tooltip.js)
-// `colorFor` - function(CharID, WorkID) -> fill color for that speaker's bars
+// `colorFor` - function(CharID, WorkID, row) -> fill color for that speech's bar
 // `onSelect` - function(index), called when a row's title is clicked
 // `onRemove` - function(index), called when a row's "×" is clicked
+// `detail`   - optional element (or selector) shown directly under the active
+//              row, e.g. the character menu. The rows below it move down to
+//              make room; when the last row is active it sits under the act labels.
 //
 // The module knows nothing about plays or characters beyond the rows it is given.
 
-function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onRemove = () => {} }) {
-  const baseWidth = 900;
-  const margin = { top: 6, right: 20, bottom: 0, left: 20 };
-  const innerWidth = baseWidth - margin.left - margin.right;   // width the shared acts fit in
+function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onRemove = () => {}, detail = null }) {
+  // The timeline fills its container's width and redraws when the window resizes.
+  const margin = { top: 16, right: 16, bottom: 8, left: 16 };
+  const MIN_INNER_WIDTH = 400;
+  let innerWidth = 860;   // width all act columns fit in; set from the container in draw()
 
   // Row layout
   const TITLE_HEIGHT = 16;
   const BAR_HEIGHT = 30;
   const ROW_HEIGHT = TITLE_HEIGHT + BAR_HEIGHT + 20;   // + scene ticks and labels
+  const ROW_SPACING = 14;                             // between rows, so the active card clears its neighbours
+  const CARD_PAD = 6;                                 // active card's margin around its row
   const FOOTER_HEIGHT = 36;                           // act labels + hint
   const MIN_COL = 24;                                 // narrowest act column
+  const ACT_LABEL_Y = 12;                             // act label baseline below the stack
+  const ACT_LABEL_PAD = 4;                            // gap between act line and its label
 
   let totalWidth = innerWidth;   // can grow when some acts are not in every row
 
@@ -52,7 +61,29 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
 
   // ---- Static elements (created once) ----------------------------------------
 
-  const svg = d3.select(container).append("svg");
+  // The svg scrolls sideways inside its own wrapper, so the detail element
+  // (positioned over the container) stays put when the timeline scrolls.
+  const root = d3.select(container).style("position", "relative");
+  const scroller = root.append("div")
+    .attr("class", "timeline-scroll")
+    .style("overflow-x", "auto");
+  const svg = scroller.append("svg");
+
+  const detailNode = detail ? d3.select(detail).node() : null;
+  const DETAIL_SPACING = 8;   // space below the detail element
+  if (detailNode) {
+    root.node().appendChild(detailNode);
+    d3.select(detailNode)
+      .style("position", "absolute")
+      .style("left", 0)
+      .style("right", 0);
+  }
+  // Vertical space the detail element takes, including its own top margin.
+  function detailHeight() {
+    if (!detailNode) return 0;
+    const marginTop = parseFloat(getComputedStyle(detailNode).marginTop) || 0;
+    return Math.ceil(detailNode.offsetHeight + marginTop + DETAIL_SPACING);
+  }
 
   const chartGroup = svg.append("g")
     .attr("transform", `translate(${margin.left},${margin.top})`);
@@ -61,6 +92,18 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
   const capture = chartGroup.append("rect")
     .attr("class", "fisheye-capture")
     .attr("fill", "transparent");
+
+  // Card behind the active row (and the detail element under it). Kept
+  // outside `layer` so it survives redraws and can slide between rows.
+  const HIGHLIGHT_PAD = 6;
+  const highlight = chartGroup.append("rect")
+    .attr("class", "active-highlight")
+    .attr("rx", 8)
+    .attr("fill", "#f2f6fd")
+    .attr("stroke", "#3b6fd8")
+    .attr("stroke-width", 1.5)
+    .style("pointer-events", "none")
+    .style("display", "none");
 
   // Everything that depends on the plays is drawn into this layer.
   const layer = chartGroup.append("g").attr("class", "timeline-layer");
@@ -86,15 +129,13 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
     const acts = [...new Set(countsByTrack.flatMap(c => [...c.keys()]))].sort((a, b) => a - b);
     const maxCount = new Map(acts.map(a => [a, d3.max(countsByTrack, c => c.get(a) ?? 0)]));
 
-    let shared = acts.filter(a => countsByTrack.every(c => c.has(a)));
-    if (!shared.length) shared = acts;
-
-    // Pixels per speech, chosen so the shared acts fill innerWidth exactly.
+    // Pixels per speech, chosen so all columns (including acts only some rows
+    // have) fill innerWidth exactly and nothing overflows.
     // Acts that would be narrower than MIN_COL are pinned to MIN_COL first.
     let pinned = new Set();
     let unit = 0;
-    for (let i = 0; i <= shared.length; i++) {
-      const free = shared.filter(a => !pinned.has(a));
+    for (let i = 0; i <= acts.length; i++) {
+      const free = acts.filter(a => !pinned.has(a));
       const freeCount = d3.sum(free, a => maxCount.get(a));
       unit = freeCount ? (innerWidth - pinned.size * MIN_COL) / freeCount : 0;
       const tooSmall = free.filter(a => maxCount.get(a) * unit < MIN_COL);
@@ -135,7 +176,7 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
       .attr("class", "block")
       .attr("y", TITLE_HEIGHT)
       .attr("height", BAR_HEIGHT)
-      .attr("fill", d => colorFor(d.CharID, d.WorkID))
+      .attr("fill", d => colorFor(d.CharID, d.WorkID, d))
       .on("mouseenter", (event, d) => tooltip.show(event, d))
       .on("mousemove", event => tooltip.move(event))
       .on("mouseleave", () => tooltip.hide());
@@ -200,7 +241,7 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
       .attr("y", 11)
       .style("font-size", "12px")
       .style("font-weight", isActive ? "bold" : "normal")
-      .style("fill", isActive ? "#000" : "#666")
+      .style("fill", isActive ? "#1f4fb4" : "#666")
       .style("cursor", "pointer")
       .text(track.title)
       .on("click", event => {
@@ -220,11 +261,10 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
     sel(".scene-tick")
       .attr("x1", d => fisheye(d.xPos))
       .attr("x2", d => fisheye(d.xPos));
-    sel(".act-label")
-      .attr("x", d => (fisheye(d.x0) + fisheye(d.x1)) / 2);
+    layoutActLabels(t);
     sel(".act-line")
-      .attr("x1", d => fisheye(d))
-      .attr("x2", d => fisheye(d));
+      .attr("x1", d => fisheye(d.x))
+      .attr("x2", d => fisheye(d.x));
 
     // Hide scene labels that would collide with the next one, row by row.
     layer.selectAll("g.track").each(function () {
@@ -248,15 +288,47 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
       : "Hover to magnify — shift-click to lock the fisheye on a section");
   }
 
+  // Act labels sit just right of their act's separator line. When the fisheye
+  // squeezes an act, its label falls back to shorter forms ("A1", then "1";
+  // "Pro.", then "P"), and is hidden if even that would reach the next label.
+  function layoutActLabels(t) {
+    const labels = layer.selectAll(".act-label").nodes()
+      .map(n => ({ n, d: d3.select(n).datum() }))
+      .sort((a, b) => a.d.x0 - b.d.x0);
+    const end = fisheye(totalWidth) + margin.right;
+
+    labels.forEach(({ n, d }, i) => {
+      const x = fisheye(d.x0) + ACT_LABEL_PAD;
+      const next = i + 1 < labels.length ? fisheye(labels[i + 1].d.x0) : end;
+      const room = next - x - 4;
+
+      // Longest form that fits: "Act 1", then "A1", then "1"; else hidden.
+      const fit = d.forms.find(f => f.width <= room);
+      const text = fit ? fit.text : null;
+
+      const s = d3.select(n).style("display", text ? null : "none");
+      if (text) s.text(text);
+      (t ? s.transition(t) : s).attr("x", x);
+    });
+  }
+
   // ---- Interaction -----------------------------------------------------------
 
   const clampX = x => Math.max(0, Math.min(totalWidth, x));
+  let frameRequested = false;
 
   chartGroup
     .on("mousemove", event => {
       if (fisheyeLocked) return;
       fisheyeFocus = clampX(d3.pointer(event, chartGroup.node())[0]);
-      updateFisheye(false);
+      // Many stacked rows means many bars: redraw at most once per frame.
+      if (!frameRequested) {
+        frameRequested = true;
+        requestAnimationFrame(() => {
+          frameRequested = false;
+          if (!fisheyeLocked && fisheyeFocus !== null) updateFisheye(false);
+        });
+      }
     })
     .on("mouseleave", () => {
       if (fisheyeLocked) return;
@@ -272,53 +344,202 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
       updateFisheye(true);
     });
 
+  // ---- Resize --------------------------------------------------------------
+
+  let lastTracks = null;
+  let lastActiveIndex = 0;
+  let lastWidth = null;
+  let resizeFrame = null;
+  // Watch the container itself, not just the window: its width also changes
+  // when the page first lays out, a scrollbar appears, or a side panel resizes.
+  new ResizeObserver(entries => {
+    const width = Math.round(entries[0].contentRect.width);
+    if (!lastTracks || width === lastWidth || resizeFrame) return;
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = null;
+      api.draw(lastTracks, lastActiveIndex);
+    });
+  }).observe(d3.select(container).node());
+
+  // Redraw when the detail element changes height (new play, wrapped columns).
+  let lastDetailHeight = null;
+  if (detailNode) {
+    new ResizeObserver(() => {
+      if (!lastTracks || detailHeight() === lastDetailHeight || resizeFrame) return;
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = null;
+        api.draw(lastTracks, lastActiveIndex);
+      });
+    }).observe(detailNode);
+  }
+
+  // ---- Vertical layout and its animation -------------------------------------
+
+  const LAYOUT_DURATION = 450;
+  let currentLayout = null;    // last layout applied (possibly mid-animation)
+  let previousActive = null;   // "index:workId" of the last active row
+
+  // Every y position that depends on which row is active, as plain numbers so
+  // two layouts can be blended.
+  function computeLayout(n, activeIndex, gap) {
+    const activeIsLast = activeIndex >= n - 1;
+    const gapInStack = activeIsLast ? 0 : gap;
+    const pitch = ROW_HEIGHT + ROW_SPACING;
+    const rowY = d3.range(n).map(i => i * pitch + (i > activeIndex ? gapInStack : 0));
+    const stackHeight = n * ROW_HEIGHT + Math.max(0, n - 1) * ROW_SPACING + gapInStack;
+    const footerBottom = margin.top + stackHeight + FOOTER_HEIGHT;
+    return {
+      rowY,
+      stackHeight,
+      svgHeight: footerBottom + margin.bottom + (activeIsLast ? gap : 0),
+      detailTop: activeIsLast ? footerBottom + margin.bottom : margin.top + rowY[activeIndex] + ROW_HEIGHT,
+      // The active card wraps the row and the detail element, leaving
+      // ROW_SPACING - CARD_PAD clear above and below. As the last row, the
+      // detail element sits under the act labels, so the card reaches down
+      // past them to wrap it too.
+      cardY: rowY[activeIndex] - CARD_PAD,
+      cardHeight: activeIsLast
+        ? (footerBottom + margin.bottom - margin.top) + gap - DETAIL_SPACING + CARD_PAD - (rowY[activeIndex] - CARD_PAD)
+        : CARD_PAD + ROW_HEIGHT + gapInStack - DETAIL_SPACING + CARD_PAD
+    };
+  }
+
+  function blendLayout(a, b, t) {
+    const mix = d3.interpolateNumber;
+    return {
+      // Rows that did not exist before start where they end up.
+      rowY: b.rowY.map((y, i) => mix(a.rowY[i] ?? y, y)(t)),
+      stackHeight: mix(a.stackHeight, b.stackHeight)(t),
+      // Never shrink the svg mid-animation, or rows below would be clipped.
+      svgHeight: t < 1 ? Math.max(a.svgHeight, b.svgHeight) : b.svgHeight,
+      detailTop: mix(a.detailTop, b.detailTop)(t),
+      cardY: mix(a.cardY, b.cardY)(t),
+      cardHeight: mix(a.cardHeight, b.cardHeight)(t)
+    };
+  }
+
+  function layoutsEqual(a, b) {
+    return a.rowY.length === b.rowY.length &&
+      a.rowY.every((y, i) => y === b.rowY[i]) &&
+      a.svgHeight === b.svgHeight && a.detailTop === b.detailTop;
+  }
+
+  function applyLayout(L) {
+    svg.attr("height", L.svgHeight);
+    capture.attr("height", L.stackHeight + 20);
+    hint.attr("y", margin.top + L.stackHeight + 32);
+    highlight.attr("y", L.cardY).attr("height", Math.max(0, L.cardHeight));
+    layer.selectAll("g.track").attr("transform", d => `translate(0,${L.rowY[d.index]})`);
+    layer.selectAll(".act-line")
+      .attr("y1", d => L.rowY[d.index] + TITLE_HEIGHT)
+      .attr("y2", d => (d.last ? L.stackHeight + ACT_LABEL_Y + 2 : L.rowY[d.index] + ROW_HEIGHT));
+    layer.selectAll(".act-label").attr("y", L.stackHeight + ACT_LABEL_Y);
+    if (detailNode) d3.select(detailNode).style("top", `${L.detailTop}px`);
+    currentLayout = L;
+  }
+
   // ---- Public API ----------------------------------------------------------
 
-  return {
+  const api = {
     // Redraw the whole stack. `tracks` = [{ workId, title, rows }].
     draw(tracks, activeIndex = 0) {
+      lastTracks = tracks;
+      lastActiveIndex = activeIndex;
       layer.selectAll("*").interrupt().remove();
       tooltip.hide();
 
+      const available = d3.select(container).node().clientWidth;
+      lastWidth = available;
+      innerWidth = Math.max(MIN_INNER_WIDTH, available - margin.left - margin.right);
+
       const columns = layoutColumns(tracks);
       totalWidth = columns.length ? columns[columns.length - 1].x1 : innerWidth;
-      const stackHeight = tracks.length * ROW_HEIGHT;
+      // Vertical layout. The detail element opens under the active row and
+      // the rows below it move down by its height; under the last row it goes
+      // below the act labels instead.
+      const gap = detailHeight();
+      lastDetailHeight = gap;
+      const target = computeLayout(tracks.length, activeIndex, gap);
 
-      svg.attr("width", totalWidth + margin.left + margin.right)
-         .attr("height", margin.top + stackHeight + FOOTER_HEIGHT);
-      capture.attr("width", totalWidth).attr("height", stackHeight + 20);
-      hint.attr("y", margin.top + stackHeight + 32);
-
-      // Faint lines at the act boundaries, through every row.
-      const edges = [...new Set(columns.flatMap(c => [c.x0, c.x1]))];
-      layer.selectAll(".act-line")
-        .data(edges)
-        .enter()
-        .append("line")
-        .attr("class", "act-line")
-        .attr("y1", 0)
-        .attr("y2", stackHeight)
-        .attr("stroke", "#e2e2e2");
+      svg.attr("width", totalWidth + margin.left + margin.right);
+      capture.attr("width", totalWidth);
+      highlight
+        .attr("x", -HIGHLIGHT_PAD - 2)
+        .attr("width", totalWidth + 2 * HIGHLIGHT_PAD + 4)
+        .style("display", tracks.length > 1 ? null : "none");
 
       tracks.forEach((track, i) => {
         const trackGroup = layer.append("g")
-          .attr("class", "track")
-          .attr("transform", `translate(0,${i * ROW_HEIGHT})`);
+          .datum({ index: i })
+          .attr("class", "track");
         drawTrackHeader(trackGroup, track, i, i === activeIndex, tracks.length > 1);
         columns.forEach(c => drawTrackAct(trackGroup, track.rows, c.act, c.x0, c.x1));
       });
 
-      // Shared act labels under the whole stack.
+      // Act separators, drawn over the bars. One segment per row, starting
+      // below the row title so titles stay readable; the last row's segment
+      // runs down past the stack so each act label hangs off its line.
+      const edges = [...new Set(columns.flatMap(c => [c.x0, c.x1]))];
+      const segments = tracks.flatMap((_, i) => edges.map(x => ({
+        x, index: i, last: i === tracks.length - 1
+      })));
+      layer.selectAll(".act-line")
+        .data(segments)
+        .enter()
+        .append("line")
+        .attr("class", "act-line")
+        .attr("stroke", "#222")
+        .attr("stroke-width", 1.5)
+        .style("pointer-events", "none");
+
+      // Shared act labels under the whole stack, left-aligned to their line.
       layer.selectAll(".act-label")
-        .data(columns.map(c => ({ x0: c.x0, x1: c.x1, act: c.act })))
+        .data(columns.map(c => ({
+          x0: c.x0,
+          forms: (c.act === 0 ? ["Prologue", "Pro.", "P"] : [`Act ${c.act}`, `A${c.act}`, `${c.act}`])
+            .map(text => ({ text }))
+        })))
         .enter()
         .append("text")
         .attr("class", "act-label")
-        .attr("y", stackHeight + 10)
-        .attr("text-anchor", "middle")
+        .attr("text-anchor", "start")
         .style("font-size", "12px")
         .style("font-weight", "bold")
-        .text(d => (d.act === 0 ? "Prologue" : `Act ${d.act}`));
+        .each(function (d) {
+          // Measure every form once so the fisheye can pick one that fits.
+          d.forms.forEach(f => {
+            this.textContent = f.text;
+            f.width = this.getComputedTextLength();
+          });
+        });
+
+      // Slide from the previous layout to the new one, so rows, the active
+      // card and the detail element glide into place. A new active play
+      // also fades the detail element in.
+      const start = currentLayout;
+      const activeChanged = previousActive !== null &&
+        previousActive !== `${activeIndex}:${tracks[activeIndex]?.workId}`;
+      previousActive = `${activeIndex}:${tracks[activeIndex]?.workId}`;
+
+      // Interrupting a running slide leaves currentLayout mid-way, so the
+      // next slide starts from wherever things are on screen.
+      svg.interrupt("layout");
+      if (start && !layoutsEqual(start, target)) {
+        applyLayout(blendLayout(start, target, 0));   // new elements start at the old spots
+        svg.transition("layout")
+          .duration(LAYOUT_DURATION)
+          .ease(d3.easeCubicInOut)
+          .tween("layout", () => t => applyLayout(blendLayout(start, target, t)));
+      } else {
+        applyLayout(target);
+      }
+
+      if (detailNode && activeChanged) {
+        d3.select(detailNode).interrupt()
+          .style("opacity", 0)
+          .transition().delay(LAYOUT_DURATION / 3).duration(LAYOUT_DURATION)
+          .style("opacity", 1);
+      }
 
       fisheyeFocus = null;
       fisheyeLocked = false;
@@ -327,7 +548,9 @@ function createTimeline({ container, tooltip, colorFor, onSelect = () => {}, onR
 
     // Re-apply colorFor to every bar, e.g. after the color menu changes.
     recolor() {
-      layer.selectAll("rect.block").attr("fill", d => colorFor(d.CharID, d.WorkID));
+      layer.selectAll("rect.block").attr("fill", d => colorFor(d.CharID, d.WorkID, d));
     }
   };
+
+  return api;
 }

@@ -8,7 +8,7 @@
 //
 // `characters` - rows from filtered_tables/characters ({ CharID, CharName, Description })
 // `chapters`   - rows of { WorkID, Section, Chapter, Description } from filtered_tables/chapters
-// `colorFor`   - function(CharID, WorkID) -> color for the speaker name
+// `colorFor`   - function(CharID, WorkID, row) -> color for the speaker name
 //
 // All cleaning of speaker IDs, speech text and scene locations happens here,
 // so callers only pass the raw paragraph row. Works for any play: CharIDs are
@@ -47,7 +47,9 @@ function createTimelineTooltip({ characters, chapters, colorFor = () => "#333" }
     if (!id || id === STAGE_DIRECTION_ID) return { name: "Stage direction", role: "" };
 
     const c = charById.get(id);
-    if (c) return { name: c.CharName || titleCase(id), role: (c.Description || "").trim() };
+    // Some names are missing ("?") in the data; fall back to the ID.
+    const name = c && c.CharName && c.CharName !== "?" ? c.CharName : null;
+    if (c) return { name: name || titleCase(id.replace(/-[a-z0-9]+$/, "")), role: (c.Description || "").trim() };
 
     // Unknown ID: drop the play suffix ("-rj") and make it readable.
     return { name: titleCase(id.replace(/-[a-z0-9]+$/, "")), role: "" };
@@ -119,7 +121,7 @@ function createTimelineTooltip({ characters, chapters, colorFor = () => "#333" }
 
     tip.append("div")
       .style("font-weight", "bold")
-      .style("color", isDirection ? "#666" : colorFor(row.CharID, row.WorkID))
+      .style("color", isDirection ? "#666" : colorFor(row.CharID, row.WorkID, row))
       .text(speaker.name);
 
     if (speaker.role) {
